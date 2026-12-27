@@ -132,7 +132,7 @@ it('preserves legacy image and video formats without specific MIME headers', asy
     ['a.jpg', 'image/jpeg'], ['b.jpeg', 'image/jpeg'], ['c.webp', 'image/webp'], ['d.gif', 'image/gif'],
     ['e.mov', 'video/quicktime'], ['f.webm', 'video/webm'],
   ];
-  const opts = await workflow(t, formats.map(([name]) => [name, Buffer.from('fixture')]));
+  const opts = await workflow(t, formats.map(([name]) => [name, Buffer.from('fixture\0')]));
   const image = await generateLocalImage(opts);
   const video = await generateLocalVideo(opts);
   assert.deepEqual(image.outputs.map(o => o.mimeType), formats.slice(0, 4).map(([, mime]) => mime));
@@ -148,7 +148,7 @@ it('propagates download cancellation', async t => {
 it('uses signatures without labels and preserves specific MIME for other formats', async t => {
   const opts = await workflow(t, [
     ['a', png], ['b', mp4], ['c', Buffer.from('000000186674797061766966', 'hex'), 'image/avif'],
-    ['d', Buffer.from('fixture'), 'VIDEO/X-MATROSKA; version=1'],
+    ['d', Buffer.from('fixture\0'), 'VIDEO/X-MATROSKA; version=1'],
   ]);
   const image = await generateLocalImage(opts);
   const video = await generateLocalVideo(opts);
@@ -345,8 +345,14 @@ for (const engine of ['comfyui', 'freevideo']) {
         });
         const saved = () => Promise.all(paths.map(path => readFile(path)));
         for (const slot of [0, 1]) {
-          for (const [body, mime] of [['<html>private-detail</html>', 'text/html'], ['Bad gateway', 'text/plain']]) {
-            files[slot] = [slot + '.mp4', Buffer.from(body), mime, status, type];
+          for (const [body, mime] of [
+            [Buffer.from('<html>private-detail</html>'), 'text/html'],
+            ...['text/plain', 'video/mp4', 'application/octet-stream', undefined].map(mime => [Buffer.from('Bad gateway'), mime] as const),
+            [Buffer.from('Passerelle défaillante', 'utf16le'), 'text/plain; charset=utf-16le'],
+            [Buffer.from('\ufeffBad gateway', 'utf16le'), 'video/mp4'],
+            [Buffer.from('\ufeffBad gateway', 'utf16le').swap16(), undefined],
+          ] as const) {
+            files[slot] = [slot + '.mp4', body, mime, status, type];
             await assert.rejects(run(), { code: 'LOCAL_OUTPUT_INVALID' });
             assert.deepEqual(await saved(), previous);
           }
@@ -365,9 +371,18 @@ for (const engine of ['comfyui', 'freevideo']) {
 }
 
 it('keeps a clip next to a container it cannot recognize', async t => {
-  const mkv = Buffer.from('1a45dfa3010000000000001f4286810142f7810142f2810442f381084282886d6174726f736b61', 'hex');
-  const result = await generateLocalVideo(await workflow(t, [['clip.mp4', mp4], ['copy.mkv', mkv, 'application/octet-stream']]));
-  assert.deepEqual(result.outputs.map(o => o.buffer), [mp4]);
+  // mkvmerge writes short sizes, so the start of the file can have no zero byte.
+  for (const head of ['1a45dfa3010000000000001f', '1a45dfa39f']) {
+    const mkv = Buffer.concat([Buffer.from(head + '4286810142f7810142f2810442f381084282886d6174726f736b61', 'hex'), Buffer.alloc(600, 0xec)]);
+    const result = await generateLocalVideo(await workflow(t, [['clip.mp4', mp4], ['copy.mkv', mkv, 'application/octet-stream']]));
+    assert.deepEqual(result.outputs.map(o => o.buffer), [mp4]);
+  }
+});
+
+it('rejects a text response with a video MIME type for a file without an extension', async t => {
+  await assert.rejects(generateLocalVideo(await workflow(t, [
+    ['clip.mp4', mp4], ['render', Buffer.from('Bad gateway'), 'video/mp4'],
+  ])), { code: 'LOCAL_OUTPUT_INVALID' });
 });
 
 it('keeps a usable FreeVideo preview when the saved clip contains a JSON error', async t => {

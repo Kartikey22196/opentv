@@ -178,6 +178,15 @@ function couldBeImage({ filename, format }: ComfyHistoryOutputItem) {
   return !extraSidecars.has(path.extname(filename).toLowerCase());
 }
 
+// An error page can have any label, and even the MIME type of the clip. Every video
+// container has control bytes in its header, such as sizes and version numbers. Text
+// has none, except for the zero next to each Latin character in UTF-16.
+function isText(buffer: Buffer) {
+  const prefix = buffer.toString('latin1', 0, 512);
+  return /^(?:\xff\xfe|\xfe\xff)/.test(prefix) || /^[^\x00-\x08\x0b\x0e-\x1f\x7f]+$/.test(prefix)
+    || /^(?:[\t\n\r -~\xa0-\xff]\0)+$/.test(prefix) || /^(?:\0[\t\n\r -~\xa0-\xff])+$/.test(prefix);
+}
+
 // The file name or history format says video, whatever the /view response claims to be.
 function declaresVideo({ filename, format }: ComfyHistoryOutputItem) {
   const mime = typeof format === 'string' ? format.split(';')[0].trim().toLowerCase() : undefined;
@@ -212,8 +221,10 @@ export async function collectComfyOutputs(
         continue;
       }
       const { buffer, header, sourceUrl } = file;
+      // An empty file can come from a placeholder node, so it is not a failed clip.
+      const failedClip = !image && isText(buffer) && (declaresVideo(item) || /^video\//i.test(header?.trim() ?? ''));
       const mimeType = matchingComfyMime(buffer, header, filename, image);
-      if (mimeType) {
+      if (mimeType && !failedClip) {
         outputs.push({ buffer, mimeType, sourceUrl });
         continue;
       }
@@ -224,10 +235,7 @@ export async function collectComfyOutputs(
       if (batch === saved) invalidOutput ??= error;
       const otherMedia = /^(audio|video)\//i.test(header?.trim() ?? '');
       if (checkImageSlot && (declared || (!otherMedia && invalidLocalImage(buffer)))) missingOutput ??= error;
-      // Text in place of a clip is an error page. An empty file can come from a placeholder node,
-      // and binary data can be a container that comfyOutputMime does not know.
-      const text = buffer.length > 0 && !buffer.subarray(0, 512).includes(0);
-      if (!image && text && declaresVideo(item)) missingOutput ??= error;
+      if (failedClip) missingOutput ??= error;
     }
     if (outputs.length) {
       // The saver numbers files by position. Dropping a failed output would shift later ones.
