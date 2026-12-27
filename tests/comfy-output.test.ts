@@ -318,7 +318,55 @@ it('keeps the previous clip when a ComfyUI video download returns an error docum
   }), { code: 'LOCAL_OUTPUT_INVALID' });
   assert.deepEqual(await readFile(saveToPath), mp4);
   files[1][1] = mp4;
-  const result = await generateLocalVideo({ baseUrl, notes, model: 'local-h3', prompt: 'blue' });
+  const retry = () => generateLocalVideo({ baseUrl, notes, model: 'local-h3', prompt: 'blue' });
+  await assert.rejects(retry(), { code: 'LOCAL_OUTPUT_INVALID' });
+  files[0][1] = mp4;
+  assert.deepEqual((await retry()).outputs.map(o => o.buffer), [mp4, mp4]);
+});
+
+for (const engine of ['comfyui', 'freevideo']) {
+  for (const type of [undefined, null, 'output']) {
+    for (const status of [200, 206]) {
+      it(`${engine} leaves all saved clips intact when one of them is an error page (type ${type}, HTTP ${status})`, async t => {
+        const dir = await mkdtemp(join(tmpdir(), 'comfy-clips-'));
+        t.after(() => rm(dir, { recursive: true, force: true }));
+        const paths = ['take.mp4', 'take-2.mp4', 'take-3.mp4'].map(name => join(dir, name));
+        const clip = (id: number) => Buffer.concat([mp4, Buffer.from([id])]);
+        const previous = paths.map((_, i) => clip(i));
+        const clips = paths.map((_, i) => clip(i + 10));
+        await Promise.all(paths.map((path, i) => writeFile(path, previous[i])));
+        const files: Candidate[] = clips.map((body, i) => [i + '.mp4', body, 'video/mp4', status, type]);
+        const { baseUrl } = await workflow(t, files);
+        const service = new ProviderService(join(dir, 'config.json'));
+        const id = 'local-minimax-h3';
+        await service.upsertProvider({ id, kind: 'local-video', name: 'Test', enabled: true, baseUrl, notes: 'engine=' + engine });
+        const run = () => service.generateVideo({
+          model: 'local-h3', prompt: 'blue', providerId: id, requiredProviderId: id, saveToPath: paths[0],
+        });
+        const saved = () => Promise.all(paths.map(path => readFile(path)));
+        for (const slot of [0, 1]) {
+          for (const [body, mime] of [['<html>private-detail</html>', 'text/html'], ['Bad gateway', 'text/plain']]) {
+            files[slot] = [slot + '.mp4', Buffer.from(body), mime, status, type];
+            await assert.rejects(run(), { code: 'LOCAL_OUTPUT_INVALID' });
+            assert.deepEqual(await saved(), previous);
+          }
+          files[slot] = [slot + '.mp4', clips[slot], 'video/mp4', status, type];
+        }
+        await run();
+        assert.deepEqual(await saved(), clips);
+        // An empty file from a placeholder node is not a failed clip.
+        files[0][1] = Buffer.alloc(0);
+        const result = await run();
+        assert.deepEqual(result.outputs.map(o => o.savedPath), paths.slice(0, 2));
+        assert.deepEqual(await readFile(paths[0]), clips[1]);
+      });
+    }
+  }
+}
+
+it('keeps a clip next to a container it cannot recognize', async t => {
+  const mkv = Buffer.from('1a45dfa3010000000000001f4286810142f7810142f2810442f381084282886d6174726f736b61', 'hex');
+  const result = await generateLocalVideo(await workflow(t, [['clip.mp4', mp4], ['copy.mkv', mkv, 'application/octet-stream']]));
   assert.deepEqual(result.outputs.map(o => o.buffer), [mp4]);
 });
 
